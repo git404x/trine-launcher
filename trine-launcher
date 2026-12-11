@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Symlink-safe entrypoint stored inside the trine_launcher package."""
+
+from pathlib import Path
+import sys
+
+ENTRYPOINT = Path(__file__).resolve()
+sys.path.insert(0, str(ENTRYPOINT.parent.parent))
+
+from trine_launcher.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main(entrypoint=ENTRYPOINT))
