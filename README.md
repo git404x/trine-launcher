@@ -8,6 +8,7 @@ Modular launcher and `options.txt` manager for **Trine** / Frozenbyte games supp
 chmod +x /path/to/trine_launcher/trine-launcher
 ln -sf /path/to/trine_launcher/trine-launcher ~/.local/bin/trine-launcher
 ```
+- **Important:** Use a **symbolic link** (`ln -s`, not a hard link `ln` or `cp`, and preserve symlinks if zipping with `tar -cf` / `zip -y`). If copied or hard-linked alone into `~/.local/bin`, it cannot find `cli.py` alongside it.
 
 - On NixOS, `~/.local/bin` is not in default GUI `$PATH`, so reference `/home/<user>/.local/bin/trine-launcher` (or `/home/<user>/Games/trine_launcher/trine-launcher`) in Heroic and Steam unless `~/.local/bin` is added to your user `PATH`.
 - Check all options anytime: `trine-launcher -h` / `trine-launcher --help`.

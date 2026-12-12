@@ -1,11 +1,31 @@
 #!/usr/bin/env python3
-"""Symlink-safe entrypoint stored inside the trine_launcher package."""
+"""Symlink-safe, folder-name-agnostic entrypoint stored inside trine_launcher."""
 
+import importlib.util
 from pathlib import Path
 import sys
 
 ENTRYPOINT = Path(__file__).resolve()
-sys.path.insert(0, str(ENTRYPOINT.parent.parent))
+PKG_DIR = ENTRYPOINT.parent
+
+if not (PKG_DIR / "__init__.py").is_file() or not (PKG_DIR / "cli.py").is_file():
+    raise SystemExit(
+        f"[trine-launcher] Error: package files (__init__.py, cli.py) not found in {PKG_DIR}.\n"
+        f"'{Path(__file__)}' appears copied or hard-linked instead of symlinked.\n"
+        f"Fix: ln -sf /path/to/trine_launcher/trine-launcher {Path(__file__)}"
+    )
+
+if "trine_launcher" not in sys.modules:
+    spec = importlib.util.spec_from_file_location(
+        "trine_launcher",
+        PKG_DIR / "__init__.py",
+        submodule_search_locations=[str(PKG_DIR)],
+    )
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"[trine-launcher] Error: failed to initialize package from {PKG_DIR}")
+    pkg = importlib.util.module_from_spec(spec)
+    sys.modules["trine_launcher"] = pkg
+    spec.loader.exec_module(pkg)
 
 from trine_launcher.cli import main  # noqa: E402
 
