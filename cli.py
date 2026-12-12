@@ -108,7 +108,11 @@ def _run(raw_argv: Optional[list[str]] = None, entrypoint: Optional[Path] = None
         logger.debug("Imported Heroic script env: %s", imported_heroic)
     logger.debug("Launch mode=%s iface=%s fw=%s fw_close=%s child=%s", args.mode, args.iface, args.fw, args.fw_close, _redact_cmd(child_cmd))
 
-    fw_iface = resolve_interface_and_ipv4(args.iface, "tailnet")[0] if args.iface == "auto" else args.iface
+    fw_iface = (
+        resolve_interface_and_ipv4(args.iface, "tailnet")[0]
+        if args.iface == "auto" or (os.name == "nt" and args.iface == "tailscale0")
+        else args.iface
+    )
     try:
         if args.fw_reset:
             reset_firewall(entry, fw_iface, port_start, port_end, args.dry_run, logger)
@@ -144,7 +148,7 @@ def _run(raw_argv: Optional[list[str]] = None, entrypoint: Optional[Path] = None
 
     remap_enabled = _resolve_remap_enabled(args.remap_overlay)
     if not child_cmd:
-        if remap_enabled:
+        if remap_enabled and os.name != "nt":
             logger.info("Shift+Tab remap inactive in beforeLaunchScript mode; move launcher to Heroic Wrappers to enable")
         if args.fw:
             try:
@@ -172,7 +176,9 @@ def _run(raw_argv: Optional[list[str]] = None, entrypoint: Optional[Path] = None
         if signum == signal.SIGINT:
             sigint_count += 1
         if child_proc is not None and child_proc.poll() is None:
-            if signum == signal.SIGINT and sigint_count == 2:
+            if os.name == "nt":
+                child_proc.kill() if sigint_count >= 2 else child_proc.terminate()
+            elif signum == signal.SIGINT and sigint_count == 2:
                 child_proc.terminate()
             elif signum == signal.SIGINT and sigint_count >= 3:
                 child_proc.kill()

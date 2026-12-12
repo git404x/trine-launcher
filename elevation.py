@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import itertools
 import os
 from pathlib import Path
@@ -10,6 +11,25 @@ import sys
 from typing import Optional
 
 from trine_launcher.firewall_backends import run_cmd
+
+
+def is_windows_admin() -> bool:
+    """Return True if current Windows process runs with Administrator privileges."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except (AttributeError, ImportError, OSError):
+        return False
+
+
+def ps_quote(val: str) -> str:
+    return "'" + val.replace("'", "''") + "'"
+
+
+def ps_encoded(script: str) -> str:
+    return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
 
 _UNIT_SEQ = itertools.count(1)
 _GUI_ENV_KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")

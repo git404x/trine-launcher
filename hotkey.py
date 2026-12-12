@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import logging
 import os
 from pathlib import Path
@@ -12,6 +11,11 @@ import struct
 import threading
 import time
 from typing import Callable, Optional
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows lacks fcntl/evdev/uinput
 
 from trine_launcher.focus import detect_focus_checker
 
@@ -111,6 +115,9 @@ class OverlayHotkeyRemapper:
 
     def __enter__(self) -> "OverlayHotkeyRemapper":
         if not self.enabled:
+            return self
+        if os.name == "nt" or fcntl is None:
+            self.logger.debug("Shift+Tab -> Shift+F3 remap is Linux-only; skipped")
             return self
         focus_fn = detect_focus_checker(self.allow_unfocused, self.logger)
         if focus_fn is None:

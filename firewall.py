@@ -11,9 +11,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Optional
+import time
+from typing import Optional, Union
 
-from trine_launcher.elevation import choose_elevators, has_no_new_privs, stop_user_unit
+from trine_launcher.elevation import choose_elevators, has_no_new_privs, is_windows_admin, ps_encoded, ps_quote, stop_user_unit
 from trine_launcher.firewall_backends import SYS_PATH, detect_backend, rules_present_live, run_cmd
 from trine_launcher.locks import acquire_file_lock, atomic_write_private, runtime_dir
 
@@ -21,6 +22,8 @@ BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 
 
 def _boot_id() -> str:
+    if os.name == "nt":
+        return "windows-persistent"
     try:
         return BOOT_ID_PATH.read_text(encoding="utf-8").strip()
     except OSError:
@@ -29,7 +32,7 @@ def _boot_id() -> str:
 
 def _fw_service_fingerprint() -> str:
     """Return unprivileged systemd firewall.service state so reloads invalidate cache."""
-    if not shutil.which("systemctl"):
+    if os.name == "nt" or not shutil.which("systemctl"):
         return ""
     res = run_cmd([
         "systemctl", "show", "firewall.service",
@@ -38,12 +41,16 @@ def _fw_service_fingerprint() -> str:
     return res.stdout.strip() if res.returncode == 0 else ""
 
 
+def _caller_id() -> str:
+    return str(os.getuid()) if hasattr(os, "getuid") else "win"
+
+
 def _state_file_path() -> Path:
-    return runtime_dir() / f"trine-launcher-fw-{os.getuid()}.json"
+    return runtime_dir() / f"trine-launcher-fw-{_caller_id()}.json"
 
 
 def _fw_lock_path() -> Path:
-    return runtime_dir() / f"trine-launcher-fw-{os.getuid()}.lock"
+    return runtime_dir() / f"trine-launcher-fw-{_caller_id()}.lock"
 
 
 def _load_fw_state() -> dict[str, object]:
@@ -70,10 +77,15 @@ def _clear_fw_state() -> None:
         pass
 
 
-def _safe_close(fd: Optional[int]) -> None:
-    if fd is not None:
+def _release_hold(handle: Optional[Union[int, Path]]) -> None:
+    if isinstance(handle, int):
         try:
-            os.close(fd)
+            os.close(handle)
+        except OSError:
+            pass
+    elif isinstance(handle, Path):
+        try:
+            handle.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -119,6 +131,18 @@ def _wait_ready(proc: subprocess.Popen[str], ready_fd: int, err_path: Path) -> s
 
 def check_ports_status(iface: str, start: int, end: int) -> tuple[bool, str]:
     """Detect whether ports are open (live query if permitted, else boot/reload cache)."""
+    if os.name == "nt":
+        backend = detect_backend()
+        live = rules_present_live(backend, iface, start, end, [])
+        if live is True:
+            return True, f"live-verified open ({backend})"
+        if live is False:
+            return False, f"live-verified closed ({backend})"
+        state = _load_fw_state()
+        if state.get("iface") == iface and state.get("start") == start and state.get("end") == end:
+            return True, f"opened earlier ({state.get('backend', 'windows-fw')})"
+        return False, "not yet opened"
+
     prev_path = os.environ.get("PATH", "")
     os.environ["PATH"] = f"{SYS_PATH}:{prev_path}"
     try:
@@ -142,6 +166,80 @@ def check_ports_status(iface: str, start: int, end: int) -> tuple[bool, str]:
     return False, "not yet opened this boot"
 
 
+def _wait_ready_file(proc: subprocess.Popen[str], ready_file: Path, err_path: Path) -> str:
+    remaining = 120.0
+    while remaining > 0:
+        if ready_file.is_file():
+            raw = ready_file.read_text(encoding="utf-8", errors="ignore")
+            text = raw.strip()
+            if text and ("\n" in raw or proc.poll() is not None):
+                return text.splitlines()[0].strip()
+        if proc.poll() is not None:
+            note = _read_stderr_note(err_path)
+            suffix = f": {note}" if note else ""
+            return f"ERR:helper exited with code {proc.returncode}{suffix}"
+        time.sleep(0.15)
+        remaining -= 0.15
+    return "ERR:timed out waiting for Windows firewall helper"
+
+
+def _run_helper_windows(
+    entrypoint: Path, action: str, iface: str, start: int, end: int, logger: logging.Logger, hold: bool
+) -> tuple[str, Optional[subprocess.Popen[str]], Optional[Path], Optional[Union[int, Path]], Optional[str]]:
+    tmpdir = Path(tempfile.mkdtemp(prefix="trine-fw-"))
+    ready_file = tmpdir / "ready.txt"
+    hold_file = tmpdir / "hold.lock"
+    if hold:
+        hold_file.write_bytes(b"")
+
+    helper_args = [
+        str(entrypoint), "--_fw-helper", action,
+        "--iface", iface, "--ports", f"{start}-{end}", "--ready-fifo", str(ready_file),
+    ]
+    if hold:
+        helper_args.extend(["--hold-fifo", str(hold_file)])
+
+    if is_windows_admin():
+        tool = "admin"
+        cmd = [sys.executable, *helper_args]
+    else:
+        ps_bin = shutil.which("powershell") or shutil.which("powershell.exe") or shutil.which("pwsh")
+        if not ps_bin:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise RuntimeError("PowerShell not available for Windows UAC firewall elevation")
+        tool = "uac"
+        arg_list = ", ".join(ps_quote(a) for a in helper_args)
+        ps_script = (
+            "try {\n"
+            f"  $p = Start-Process -FilePath {ps_quote(sys.executable)} "
+            f"-ArgumentList @({arg_list}) -Verb RunAs -Wait -PassThru -WindowStyle Hidden\n"
+            "  if (-not $p) { exit 126 }\n"
+            "  exit $p.ExitCode\n"
+            "} catch { exit 126 }\n"
+        )
+        cmd = [ps_bin, "-NoProfile", "-NonInteractive", "-EncodedCommand", ps_encoded(ps_script)]
+
+    logger.debug("Firewall elevation [%s]: %s", action, tool)
+    err_path = tmpdir / "elev-win.err"
+    proc: Optional[subprocess.Popen[str]] = None
+    try:
+        with open(err_path, "w", encoding="utf-8") as err_handle:
+            proc = subprocess.Popen(cmd, stderr=err_handle, text=True)
+        status = _wait_ready_file(proc, ready_file, err_path)
+        if status.startswith("OK:"):
+            if not hold:
+                proc.wait(timeout=5)
+            return status, proc, tmpdir, (hold_file if hold else None), None
+        if proc.poll() == 126:
+            raise RuntimeError(f"Firewall {action} canceled/denied by user (UAC)")
+        raise RuntimeError(f"Firewall {action} failed ({tool}): {status}")
+    except BaseException:
+        _release_hold(hold_file if hold else None)
+        _stop_proc_and_unit(proc, None)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
+
+
 def _stop_proc_and_unit(proc: Optional[subprocess.Popen[str]], unit: Optional[str]) -> None:
     if proc is not None and proc.poll() is None:
         proc.terminate()
@@ -155,7 +253,10 @@ def _stop_proc_and_unit(proc: Optional[subprocess.Popen[str]], unit: Optional[st
 
 def _run_helper_elevated(
     entrypoint: Path, action: str, iface: str, start: int, end: int, logger: logging.Logger, hold: bool
-) -> tuple[str, Optional[subprocess.Popen[str]], Optional[Path], Optional[int], Optional[str]]:
+) -> tuple[str, Optional[subprocess.Popen[str]], Optional[Path], Optional[Union[int, Path]], Optional[str]]:
+    if os.name == "nt":
+        return _run_helper_windows(entrypoint, action, iface, start, end, logger, hold)
+
     elevators = choose_elevators(action, iface, start, end)
     if not elevators:
         if has_no_new_privs():
@@ -181,7 +282,7 @@ def _run_helper_elevated(
     last_err = "unknown error"
     active_proc: Optional[subprocess.Popen[str]] = None
     active_unit: Optional[str] = None
-    active_hold: Optional[int] = None
+    active_hold: Optional[Union[int, Path]] = None
     try:
         for idx, (tool, prefix, unit, devnull_stdin) in enumerate(elevators):
             logger.debug("Firewall elevation (%d/%d) [%s]: %s", idx + 1, len(elevators), action, tool)
@@ -205,7 +306,7 @@ def _run_helper_elevated(
                 return status, proc, tmpdir, hold_fd, unit
 
             last_err = status
-            _safe_close(hold_fd)
+            _release_hold(hold_fd)
             _stop_proc_and_unit(proc, unit)
             active_proc = active_hold = active_unit = None
             logger.warning("Elevation via '%s' failed: %s", tool, last_err)
@@ -214,7 +315,7 @@ def _run_helper_elevated(
 
         raise RuntimeError(f"Firewall {action} failed: {last_err}")
     except BaseException:
-        _safe_close(active_hold)
+        _release_hold(active_hold)
         _stop_proc_and_unit(active_proc, active_unit)
         shutil.rmtree(tmpdir, ignore_errors=True)
         raise
@@ -248,10 +349,13 @@ def reset_firewall(
 ) -> None:
     """Remove script rules and reload firewall daemon back to original state."""
     with acquire_file_lock(_fw_lock_path()):
+        state = _load_fw_state()
+        saved_iface = state.get("iface")
+        target_iface = saved_iface if isinstance(saved_iface, str) and saved_iface and iface in ("auto", "tailscale0") else iface
         if dry_run:
-            logger.info("[dry-run] Would remove UDP/TCP %d-%d on %s and reload firewall", start, end, iface)
+            logger.info("[dry-run] Would remove UDP/TCP %d-%d on %s and reload firewall", start, end, target_iface)
             return
-        status, _, tmpdir, _, _ = _run_helper_elevated(entrypoint, "reset", iface, start, end, logger, hold=False)
+        status, _, tmpdir, _, _ = _run_helper_elevated(entrypoint, "reset", target_iface, start, end, logger, hold=False)
         if tmpdir is not None:
             shutil.rmtree(tmpdir, ignore_errors=True)
         _clear_fw_state()
@@ -264,7 +368,7 @@ class SessionFirewallGuard:
     def __init__(self, entrypoint: Path, iface: str, start: int, end: int, dry_run: bool, logger: logging.Logger) -> None:
         self.entrypoint, self.iface, self.start, self.end, self.dry_run, self.logger = entrypoint, iface, start, end, dry_run, logger
         self._tmpdir: Optional[Path] = None
-        self._hold_fd: Optional[int] = None
+        self._hold_fd: Optional[Union[int, Path]] = None
         self._proc: Optional[subprocess.Popen[str]] = None
         self._unit: Optional[str] = None
 
@@ -282,7 +386,7 @@ class SessionFirewallGuard:
             return self
 
     def __exit__(self, *_exc: object) -> None:
-        _safe_close(self._hold_fd)
+        _release_hold(self._hold_fd)
         self._hold_fd = None
         if self._proc is not None:
             try:

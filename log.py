@@ -8,15 +8,31 @@ import os
 from pathlib import Path
 import stat
 import sys
+import tempfile
 
 from trine_launcher.locks import runtime_dir
 
-DEFAULT_LOG_PATH = Path(os.environ.get("TRINE_LAUNCHER_LOG", "/tmp/trine-launcher.log"))
+_DEFAULT_RAW = (
+    str(Path(tempfile.gettempdir()) / "trine-launcher.log")
+    if os.name == "nt"
+    else "/tmp/trine-launcher.log"
+)
+DEFAULT_LOG_PATH = Path(os.environ.get("TRINE_LAUNCHER_LOG", _DEFAULT_RAW))
 
 
 def _resolve_safe_log_path(target: Path) -> Path:
-    """Validate log path against symlink/ownership tampering and enforce 0600 mode."""
+    """Validate log path against symlink/ownership tampering (POSIX) and return writable path."""
     candidates = [target, runtime_dir() / "trine-launcher.log"]
+    if os.name == "nt":
+        for cand in candidates:
+            try:
+                cand.parent.mkdir(parents=True, exist_ok=True)
+                with open(cand, "a", encoding="utf-8"):
+                    return cand
+            except OSError:
+                continue
+        return target
+
     uid = os.getuid()
     for cand in candidates:
         try:

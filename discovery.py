@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import ipaddress
 import json
 import os
@@ -13,6 +12,11 @@ import socket
 import struct
 import subprocess
 from typing import Optional
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows lacks fcntl
 
 KNOWN_APP_DIRS: dict[str, str] = {
     "35700": "Trine1",
@@ -198,10 +202,17 @@ def detect_options_file(
 
     has_wine_prefix = bool(search_roots)
     if not search_roots:
-        xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-        for root in (Path.home() / ".frozenbyte", xdg_cfg, Path.home() / ".local" / "share"):
-            if root.is_dir():
-                search_roots.append(root)
+        if os.name == "nt":
+            appdata = os.environ.get("APPDATA", "").strip()
+            roaming = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+            for root in (roaming, Path.home() / "AppData" / "Local"):
+                if root.is_dir():
+                    search_roots.append(root)
+        else:
+            xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+            for root in (Path.home() / ".frozenbyte", xdg_cfg, Path.home() / ".local" / "share"):
+                if root.is_dir():
+                    search_roots.append(root)
 
     if dir_hint:
         for root in search_roots:
@@ -229,7 +240,7 @@ _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
 
 def _iter_iface_ipv4s() -> list[tuple[str, str]]:
-    if not shutil.which("ip"):
+    if os.name == "nt" or not shutil.which("ip"):
         return []
     try:
         res = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=2, check=False)
@@ -246,18 +257,57 @@ def _iter_iface_ipv4s() -> list[tuple[str, str]]:
     return pairs
 
 
+def _ioctl_ipv4(iface: str) -> Optional[str]:
+    """Query IPv4 address for `iface` via SIOCGIFADDR without netlink (POSIX)."""
+    if fcntl is None or os.name == "nt":
+        return None
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            ifreq = struct.pack("256s", iface.encode("utf-8")[:15])
+            return socket.inet_ntoa(fcntl.ioctl(sock.fileno(), 0x8915, ifreq)[20:24])
+    except OSError:
+        return None
+
+
+def _find_tailscale_cli() -> Optional[str]:
+    found = shutil.which("tailscale")
+    if found:
+        return found
+    if os.name == "nt":
+        for root_env in ("ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(root_env, "").strip()
+            if not base:
+                continue
+            for rel in ("Tailscale\\tailscale.exe", "Tailscale IPN\\tailscale.exe"):
+                cand = Path(base) / rel
+                if cand.is_file():
+                    return str(cand)
+    return None
+
+
+def _in_cgnat(ip_str: Optional[str]) -> bool:
+    if not ip_str:
+        return False
+    try:
+        return ipaddress.IPv4Address(ip_str) in _CGNAT_NET
+    except ValueError:
+        return False
+
+
 def resolve_interface_and_ipv4(iface: str, mode: str = "tailnet") -> tuple[str, Optional[str]]:
-    """Resolve `(iface_name, ipv4)` via tailscale CLI, dev, 100.64/10 CGNAT scan, or LAN fallback."""
+    """Resolve `(iface_name, ipv4)` via tailscale CLI, dev/tun ioctl, 100.64/10 scan, or LAN."""
     iface_addrs = _iter_iface_ipv4s()
     ip_to_dev = {ip: dev for dev, ip in iface_addrs}
 
-    if (iface == "auto" or iface.startswith("tailscale")) and shutil.which("tailscale"):
+    ts_cli = _find_tailscale_cli() if (iface == "auto" or iface.startswith("tailscale")) else None
+    if ts_cli:
         try:
-            res = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=2, check=False)
+            res = subprocess.run([ts_cli, "ip", "-4"], capture_output=True, text=True, timeout=2, check=False)
             for line in res.stdout.splitlines() if res.returncode == 0 else ():
                 ip_str = line.strip()
                 if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip_str):
-                    return ip_to_dev.get(ip_str, "tailscale0" if iface == "auto" else iface), ip_str
+                    default_dev = "Tailscale" if os.name == "nt" else ("tailscale0" if iface == "auto" else iface)
+                    return ip_to_dev.get(ip_str, default_dev), ip_str
         except (OSError, subprocess.TimeoutExpired):
             pass
 
@@ -265,20 +315,29 @@ def resolve_interface_and_ipv4(iface: str, mode: str = "tailnet") -> tuple[str, 
         for dev, ip_str in iface_addrs:
             if dev == iface:
                 return dev, ip_str
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                ifreq = struct.pack("256s", iface.encode("utf-8")[:15])
-                return iface, socket.inet_ntoa(fcntl.ioctl(sock.fileno(), 0x8915, ifreq)[20:24])
-        except OSError:
-            pass
+        ip_str = _ioctl_ipv4(iface)
+        if ip_str:
+            return iface, ip_str
 
     if iface in ("auto", "tailscale0"):
         for dev, ip_str in iface_addrs:
+            if dev.startswith(("tailscale", "tun")) and _in_cgnat(ip_str):
+                return dev, ip_str
+        for cand in ("tailscale0", "tun0", "tun1"):
+            ip_str = _ioctl_ipv4(cand)
+            if _in_cgnat(ip_str):
+                return cand, ip_str
+        for dev, ip_str in iface_addrs:
+            if _in_cgnat(ip_str):
+                return dev, ip_str
+        if os.name == "nt":
             try:
-                if ipaddress.IPv4Address(ip_str) in _CGNAT_NET:
-                    return dev, ip_str
-            except ValueError:
-                continue
+                for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                    cand_ip = info[4][0]
+                    if _in_cgnat(cand_ip):
+                        return "Tailscale", cand_ip
+            except OSError:
+                pass
 
     if mode == "lan":
         try:
